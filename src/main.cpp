@@ -2,48 +2,31 @@
 #include <string>
 #include <vector>
 
-#include "DeckLinkAPI.h"
-#include "DeckLinkAPIDiscovery.h"
+#include "decklink_output.h"
+#include "media_reader.h"
 
 static void printUsage()
 {
-    std::cout << "sdi-slingshot [--list-devices] [--device N] [--loop] [--no-audio] <file.mov|file.mp4>\n";
+    std::cout << "sdi-slingshot [--list-devices] [--probe] [--device N] [--loop] [--no-audio] <file.mov|file.mp4>\n";
 }
 
 static bool listDevices()
 {
-    IDeckLinkIterator* iterator = CreateDeckLinkIteratorInstance();
-    if (!iterator)
+    std::vector<DeckLinkDeviceInfo> devices;
+    std::string err;
+    if (!DeckLinkOutput::listDevices(devices, err))
     {
-        std::cerr << "DeckLink: unable to create iterator. Is Desktop Video installed?\n";
+        std::cerr << "DeckLink: " << err << "\n";
         return false;
     }
 
-    IDeckLink* deckLink = nullptr;
-    int idx = 0;
     std::cout << "Available DeckLink output devices:\n";
-    while (iterator->Next(&deckLink) == S_OK)
-    {
-        CFStringRef nameRef = nullptr;
-        if (deckLink->GetDisplayName(&nameRef) == S_OK && nameRef)
-        {
-            char nameBuf[512] = {0};
-            if (CFStringGetCString(nameRef, nameBuf, sizeof(nameBuf), kCFStringEncodingUTF8))
-                std::cout << "  [" << idx << "] " << nameBuf << "\n";
-            else
-                std::cout << "  [" << idx << "] (unreadable name)\n";
-            CFRelease(nameRef);
-        }
-        else
-        {
-            std::cout << "  [" << idx << "] (unknown)\n";
-        }
+    for (const auto& d : devices)
+        std::cout << "  [" << d.index << "] " << d.name << "\n";
 
-        deckLink->Release();
-        idx++;
-    }
+    if (devices.empty())
+        std::cout << "  (none found)\n";
 
-    iterator->Release();
     return true;
 }
 
@@ -56,6 +39,7 @@ int main(int argc, char** argv)
     }
 
     bool listOnly = false;
+    bool probeOnly = false;
     int deviceIndex = 0;
     bool loop = false;
     bool audio = true;
@@ -66,6 +50,8 @@ int main(int argc, char** argv)
         std::string arg = argv[i];
         if (arg == "--list-devices")
             listOnly = true;
+        else if (arg == "--probe")
+            probeOnly = true;
         else if (arg == "--loop")
             loop = true;
         else if (arg == "--no-audio")
@@ -96,11 +82,34 @@ int main(int argc, char** argv)
     std::cout << "Loop: " << (loop ? "yes" : "no") << "\n";
     std::cout << "Audio: " << (audio ? "yes" : "no") << "\n\n";
 
+    MediaInfo info;
+    std::string probeErr;
+    if (!MediaReader::probeFile(inputFile, info, probeErr))
+    {
+        std::cerr << "Media probe failed: " << probeErr << "\n";
+        return 1;
+    }
+
+    std::cout << "Media info:\n";
+    std::cout << "  Resolution: " << info.width << "x" << info.height << "\n";
+    std::cout << "  FPS: " << info.fps << "\n";
+    std::cout << "  Duration: " << info.durationSeconds << "s\n";
+    std::cout << "  Codec: " << info.codec << "\n";
+    std::cout << "  Has audio: " << (info.hasAudio ? "yes" : "no") << "\n";
+    std::cout << "  Suggested DeckLink mode: " << DeckLinkOutput::recommendMode(info.width, info.height, info.fps) << "\n\n";
+
+    if (probeOnly)
+    {
+        std::cout << "Probe complete (--probe mode, no SDI playout attempted).\n";
+        return 0;
+    }
+
     std::cout << "Current status:\n";
     std::cout << "  - DeckLink SDK wired\n";
     std::cout << "  - Device listing implemented\n";
-    std::cout << "  - Playback pipeline scaffolded\n";
-    std::cout << "\nNext: AVFoundation decode + scheduled SDI output.\n";
+    std::cout << "  - AVFoundation file probe implemented\n";
+    std::cout << "  - Scheduled SDI playout implementation pending\n";
 
+    std::cout << "\nNext: decode frames + schedule to IDeckLinkOutput.\n";
     return 0;
 }

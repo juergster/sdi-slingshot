@@ -8,10 +8,11 @@ Initial implementation scaffold.
 Implemented:
 - CLI argument parsing
 - DeckLink device enumeration (`--list-devices`)
+- AVFoundation media probe (`--probe`) for `.mov` / `.mp4`
 - Build system + SDK wiring
 
 Planned next:
-- AVFoundation media decode
+- Frame decode path
 - DeckLink scheduled frame output
 - Optional SDI audio playout
 
@@ -26,6 +27,7 @@ make
 
 ```bash
 ./sdi-slingshot --list-devices
+./sdi-slingshot --probe input.mov
 ./sdi-slingshot --device 0 input.mov
 ./sdi-slingshot --device 0 --loop --no-audio input.mp4
 ```
