@@ -1,3 +1,4 @@
 sdi-slingshot
 *.o
 .DS_Store
+third_party/

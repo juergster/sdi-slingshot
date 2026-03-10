@@ -1,22 +1,47 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#include <csignal>
+#include <atomic>
 
 #include "decklink_output.h"
 #include "media_reader.h"
 
-static void printUsage()
+static std::atomic<bool> g_signalReceived{false};
+static DeckLinkOutput* g_outputPtr = nullptr;
+
+static void signalHandler(int /*sig*/)
 {
-    std::cout << "sdi-slingshot [--list-devices] [--probe] [--device N] [--loop] [--no-audio] <file.mov|file.mp4>\n";
+    g_signalReceived = true;
+    if (g_outputPtr)
+        g_outputPtr->requestStop();
 }
 
-static bool listDevices()
+static void printUsage()
+{
+    std::cerr << "Usage: sdi-slingshot [OPTIONS] <file.mov|file.mp4>\n"
+              << "\n"
+              << "Options:\n"
+              << "  --list-devices   List available DeckLink output devices\n"
+              << "  --probe          Probe media file and print info (no playout)\n"
+              << "  --device N       Use DeckLink device index N (default: 0)\n"
+              << "  --loop           Loop playback continuously\n"
+              << "  --no-audio       Disable audio playout\n"
+              << "\n"
+              << "Examples:\n"
+              << "  sdi-slingshot --list-devices\n"
+              << "  sdi-slingshot --probe input.mov\n"
+              << "  sdi-slingshot --device 0 input.mov\n"
+              << "  sdi-slingshot --device 0 --loop --no-audio input.mp4\n";
+}
+
+static bool doListDevices()
 {
     std::vector<DeckLinkDeviceInfo> devices;
     std::string err;
     if (!DeckLinkOutput::listDevices(devices, err))
     {
-        std::cerr << "DeckLink: " << err << "\n";
+        std::cerr << "Error: " << err << "\n";
         return false;
     }
 
@@ -58,58 +83,95 @@ int main(int argc, char** argv)
             audio = false;
         else if (arg == "--device" && i + 1 < argc)
             deviceIndex = std::stoi(argv[++i]);
+        else if (arg == "--help" || arg == "-h")
+        {
+            printUsage();
+            return 0;
+        }
         else if (!arg.empty() && arg[0] != '-')
             inputFile = arg;
         else
         {
+            std::cerr << "Unknown option: " << arg << "\n";
             printUsage();
             return 1;
         }
     }
 
     if (listOnly)
-        return listDevices() ? 0 : 1;
+        return doListDevices() ? 0 : 1;
 
     if (inputFile.empty())
     {
+        std::cerr << "Error: No input file specified.\n";
         printUsage();
         return 1;
     }
 
-    std::cout << "SDI Slingshot (initial implementation)\n";
-    std::cout << "Input: " << inputFile << "\n";
-    std::cout << "Device index: " << deviceIndex << "\n";
-    std::cout << "Loop: " << (loop ? "yes" : "no") << "\n";
-    std::cout << "Audio: " << (audio ? "yes" : "no") << "\n\n";
-
-    MediaInfo info;
-    std::string probeErr;
-    if (!MediaReader::probeFile(inputFile, info, probeErr))
+    // Open and probe media file
+    MediaReader reader;
+    std::string err;
+    if (!reader.open(inputFile, err))
     {
-        std::cerr << "Media probe failed: " << probeErr << "\n";
+        std::cerr << "Error: " << err << "\n";
         return 1;
     }
 
-    std::cout << "Media info:\n";
-    std::cout << "  Resolution: " << info.width << "x" << info.height << "\n";
-    std::cout << "  FPS: " << info.fps << "\n";
-    std::cout << "  Duration: " << info.durationSeconds << "s\n";
-    std::cout << "  Codec: " << info.codec << "\n";
-    std::cout << "  Has audio: " << (info.hasAudio ? "yes" : "no") << "\n";
-    std::cout << "  Suggested DeckLink mode: " << DeckLinkOutput::recommendMode(info.width, info.height, info.fps) << "\n\n";
+    const MediaInfo& info = reader.info();
+
+    std::cout << "Input: " << inputFile << "\n"
+              << "  Resolution: " << info.width << "x" << info.height << "\n"
+              << "  FPS: " << info.fps << "\n"
+              << "  Duration: " << info.durationSeconds << "s\n"
+              << "  Codec: " << info.codec << "\n"
+              << "  Audio: " << (info.hasAudio ? "yes" : "no");
+    if (info.hasAudio)
+        std::cout << " (" << info.audioChannels << "ch, " << info.audioSampleRate << " Hz)";
+    std::cout << "\n"
+              << "  Suggested mode: " << DeckLinkOutput::recommendMode(info.width, info.height, info.fps) << "\n\n";
 
     if (probeOnly)
     {
-        std::cout << "Probe complete (--probe mode, no SDI playout attempted).\n";
+        std::cout << "Probe complete.\n";
         return 0;
     }
 
-    std::cout << "Current status:\n";
-    std::cout << "  - DeckLink SDK wired\n";
-    std::cout << "  - Device listing implemented\n";
-    std::cout << "  - AVFoundation file probe implemented\n";
-    std::cout << "  - Scheduled SDI playout implementation pending\n";
+    // Set up signal handlers
+    signal(SIGINT, signalHandler);
+    signal(SIGTERM, signalHandler);
 
-    std::cout << "\nNext: decode frames + schedule to IDeckLinkOutput.\n";
+    // Initialize DeckLink output
+    DeckLinkOutput output;
+    g_outputPtr = &output;
+
+    PlaybackConfig config;
+    config.deviceIndex = deviceIndex;
+    config.loop = loop;
+    config.audio = audio;
+
+    if (!output.init(config, reader, err))
+    {
+        std::cerr << "Error: " << err << "\n";
+        return 1;
+    }
+
+    std::cout << "Starting SDI playout"
+              << (loop ? " (loop)" : "")
+              << (!audio ? " (no audio)" : "")
+              << "...\n"
+              << "Press Ctrl+C to stop.\n\n";
+
+    if (!output.run(err))
+    {
+        std::cerr << "Error: " << err << "\n";
+        return 1;
+    }
+
+    // Block until playback finishes (end of file) or Ctrl+C
+    output.waitUntilStopped();
+    g_outputPtr = nullptr;
+    reader.close();
+
+    std::cout << "Playback finished.\n";
     return 0;
 }
